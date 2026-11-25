@@ -13,19 +13,24 @@ extern fn slab_midi_connect() c_int;
 extern fn slab_midi_take_rescan() c_int;
 extern fn slab_midi_source_name(i: c_int, buf: [*]u8, cap: c_int) c_int;
 extern fn slab_midi_source_id(i: c_int) i32;
-extern fn slab_midi_pop() u32;
+extern fn slab_midi_pop(out: *[3]u32) c_int;
 extern fn slab_midi_take_dropped() c_uint;
 
 pub const Kind = enum(u8) { note_off, note_on, poly_pressure, cc, program, pressure, bend };
 
 /// One channel message. `a` and `b` are the data bytes; for `bend`, `a` is
-/// the low and `b` the high 7 bits.
+/// the low and `b` the high 7 bits. A MIDI 2.0 message's wider values are
+/// scaled into them, and its velocity kept whole in `vel16`.
 pub const Msg = struct {
     src: u8,
     kind: Kind,
     channel: u4,
     a: u8,
     b: u8,
+    /// The UMP group (0..15): with the channel, which of 256 a message is on.
+    group: u4 = 0,
+    /// A note's velocity at 16 bits; a MIDI 1.0 velocity is scaled up.
+    vel16: u16 = 0,
 
     /// A pitch bend as -1...1.
     pub fn bendValue(m: Msg) f32 {
@@ -34,24 +39,68 @@ pub const Msg = struct {
     }
 };
 
-/// Unpack a queued message (`src<<24 | status<<16 | a<<8 | b`).
-pub fn decode(raw: u32) ?Msg {
-    const st: u8 = @truncate(raw >> 16);
-    if (st < 0x80 or st >= 0xF0) return null;
-    var kind: Kind = switch (st >> 4) {
+/// A queued Universal MIDI Packet: the source's index and the message's
+/// one or two words (`w1` is 0 for a 32-bit message).
+pub const Raw = struct { src: u8, w0: u32, w1: u32 = 0 };
+
+/// Decode a channel-voice UMP: type 2 (MIDI 1.0 in UMP) or type 4 (MIDI
+/// 2.0). Anything else, and MIDI 2.0's per-note and registered
+/// controllers, is null for now.
+pub fn decode(raw: Raw) ?Msg {
+    const group: u4 = @truncate(raw.w0 >> 24);
+    return switch (raw.w0 >> 28) {
+        0x2 => decode1(raw.src, group, raw.w0),
+        0x4 => decode2(raw.src, group, raw.w0, raw.w1),
+        else => null,
+    };
+}
+
+fn kindOf(status: u4) ?Kind {
+    return switch (status) {
         0x8 => .note_off,
         0x9 => .note_on,
         0xA => .poly_pressure,
         0xB => .cc,
         0xC => .program,
         0xD => .pressure,
-        else => .bend,
+        0xE => .bend,
+        else => null,
     };
-    const a: u8 = @truncate(raw >> 8);
-    const b: u8 = @truncate(raw);
+}
+
+/// MIDI 1.0 bytes, as they were before UMP.
+fn decode1(src: u8, group: u4, w0: u32) ?Msg {
+    const st: u8 = @truncate(w0 >> 16);
+    if (st < 0x80 or st >= 0xF0) return null;
+    var kind = kindOf(@truncate(st >> 4)) orelse return null;
+    const a: u8 = @as(u8, @truncate(w0 >> 8)) & 0x7F;
+    const b: u8 = @as(u8, @truncate(w0)) & 0x7F;
     // A note-on at velocity 0 is a note-off.
     if (kind == .note_on and b == 0) kind = .note_off;
-    return .{ .src = @truncate(raw >> 24), .kind = kind, .channel = @truncate(st), .a = a & 0x7F, .b = b & 0x7F };
+    return .{ .src = src, .kind = kind, .channel = @truncate(st), .a = a, .b = b, .group = group, .vel16 = @as(u16, b) << 9 };
+}
+
+/// MIDI 2.0: 16-bit velocities, 32-bit controllers, pressure and bend.
+fn decode2(src: u8, group: u4, w0: u32, w1: u32) ?Msg {
+    const kind = kindOf(@truncate(w0 >> 20)) orelse return null;
+    var m = Msg{ .src = src, .kind = kind, .channel = @truncate(w0 >> 16), .a = @as(u8, @truncate(w0 >> 8)) & 0x7F, .b = 0, .group = group };
+    switch (kind) {
+        .note_on, .note_off => {
+            m.vel16 = @truncate(w1 >> 16);
+            // In MIDI 2.0 a note-on at velocity 0 is still a note-on.
+            m.b = @intCast(m.vel16 >> 9);
+            if (kind == .note_on) m.b = @max(m.b, 1);
+        },
+        .poly_pressure, .cc => m.b = @intCast(w1 >> 25),
+        .pressure => m.a = @intCast(w1 >> 25),
+        .program => m.a = @as(u8, @truncate(w1 >> 24)) & 0x7F,
+        .bend => {
+            const v: u14 = @intCast(w1 >> 18);
+            m.a = @as(u8, @truncate(v)) & 0x7F;
+            m.b = @intCast(v >> 7);
+        },
+    }
+    return m;
 }
 
 // ── Live state ───────────────────────────────────────────────────────
@@ -199,8 +248,10 @@ pub fn poll(out: []Msg) usize {
 }
 
 const Native = struct {
-    fn pop() u32 {
-        return slab_midi_pop();
+    fn pop() ?Raw {
+        var w: [3]u32 = undefined;
+        if (slab_midi_pop(&w) == 0) return null;
+        return .{ .src = @truncate(w[0]), .w0 = w[1], .w1 = w[2] };
     }
     fn takeRescan() bool {
         return slab_midi_take_rescan() != 0;
@@ -217,11 +268,10 @@ fn pollFrom(comptime io: type, out: []Msg) usize {
     const rescan_due = io.takeRescan();
     var n: usize = 0;
     while (true) {
-        const raw = io.pop();
-        if (raw == 0) break;
+        const raw = io.pop() orelse break;
         const m = decode(raw) orelse continue;
         if (claim == null or !claim.?(m)) apply(m);
-        if (log_all) std.log.info("midi src={d} ch={d} {s} a={d} b={d}", .{ m.src, @as(u8, m.channel) + 1, @tagName(m.kind), m.a, m.b });
+        if (log_all) std.log.info("midi src={d} grp={d} ch={d} {s} a={d} b={d} vel16={d}", .{ m.src, @as(u8, m.group) + 1, @as(u8, m.channel) + 1, @tagName(m.kind), m.a, m.b, m.vel16 });
         if (n < out.len) {
             out[n] = m;
             n += 1;
@@ -234,8 +284,14 @@ fn pollFrom(comptime io: type, out: []Msg) usize {
 
 // ── Tests ────────────────────────────────────────────────────────────
 
-fn pack(src: u8, st: u8, a: u8, b: u8) u32 {
-    return @as(u32, src) << 24 | @as(u32, st) << 16 | @as(u32, a) << 8 | b;
+/// A MIDI 1.0 message as the type-2 UMP CoreMIDI would queue.
+fn pack(src: u8, st: u8, a: u8, b: u8) Raw {
+    return .{ .src = src, .w0 = 0x2 << 28 | @as(u32, st) << 16 | @as(u32, a) << 8 | b };
+}
+
+/// A MIDI 2.0 channel-voice message (type 4) on group 0.
+fn pack2(src: u8, status: u4, ch: u4, index: u8, w1: u32) Raw {
+    return .{ .src = src, .w0 = 0x4 << 28 | @as(u32, status) << 20 | @as(u32, ch) << 16 | @as(u32, index) << 8, .w1 = w1 };
 }
 
 fn reset() void {
@@ -253,6 +309,7 @@ test "decode: channel messages, note-on at velocity 0 is a note-off" {
     try std.testing.expectEqual(Kind.cc, decode(pack(2, 0xB9, 70, 5)).?.kind);
     try std.testing.expect(decode(pack(0, 0xF8, 0, 0)) == null);
     try std.testing.expect(decode(pack(0, 0x00, 0, 0)) == null);
+    try std.testing.expect(decode(.{ .src = 0, .w0 = 0x1 << 28 | 0xF8 << 16 }) == null);
 }
 
 test "bend spans -1 to 1 with the center at 8192" {
@@ -324,11 +381,11 @@ test "poll: a note-on queued before its source went is released" {
     defer sourcesNow(&.{});
     sourcesNow(&.{ 10, 20 });
     const Fake = struct {
-        var queue: [2]u32 = undefined;
+        var queue: [1]Raw = undefined;
         var at: usize = 0;
         var gone = false;
-        fn pop() u32 {
-            if (at >= queue.len) return 0;
+        fn pop() ?Raw {
+            if (at >= queue.len) return null;
             at += 1;
             return queue[at - 1];
         }
@@ -342,9 +399,37 @@ test "poll: a note-on queued before its source went is released" {
     };
     // Source 20 sent a note-on just before it went; the rescan notice
     // and the message are both pending when the frame polls.
-    Fake.queue = .{ pack(1, 0x90, 62, 90), 0 };
+    Fake.queue = .{pack(1, 0x90, 62, 90)};
     var out: [4]Msg = undefined;
     _ = pollFrom(Fake, &out);
     try std.testing.expect(Fake.gone);
     try std.testing.expectEqual(@as(u128, 0), sounding());
+}
+
+test "decode: MIDI 2.0 keeps a note's 16-bit velocity, and velocity 0 is a note-on" {
+    const on = decode(pack2(0, 0x9, 3, 60, 0xFFFF << 16)).?;
+    try std.testing.expectEqual(Kind.note_on, on.kind);
+    try std.testing.expectEqual(@as(u4, 3), on.channel);
+    try std.testing.expectEqual(@as(u16, 0xFFFF), on.vel16);
+    try std.testing.expectEqual(@as(u8, 127), on.b);
+    const soft = decode(pack2(0, 0x9, 0, 60, 300 << 16)).?;
+    try std.testing.expectEqual(@as(u16, 300), soft.vel16);
+    const zero = decode(pack2(0, 0x9, 0, 60, 0)).?;
+    try std.testing.expectEqual(Kind.note_on, zero.kind);
+    try std.testing.expectEqual(@as(u8, 1), zero.b);
+    try std.testing.expectEqual(Kind.note_off, decode(pack2(0, 0x8, 0, 60, 0)).?.kind);
+}
+
+test "decode: MIDI 2.0 controllers, bend and the group scale into the 7-bit fields" {
+    const ctl = decode(pack2(0, 0xB, 0, 64, 0xFFFF_FFFF)).?;
+    try std.testing.expectEqual(Kind.cc, ctl.kind);
+    try std.testing.expectEqual(@as(u8, 64), ctl.a);
+    try std.testing.expectEqual(@as(u8, 127), ctl.b);
+    const mid = decode(pack2(0, 0xE, 0, 0, 0x8000_0000)).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 0), mid.bendValue(), 1e-3);
+    var g = pack2(0, 0x9, 9, 36, 0x8000 << 16);
+    g.w0 |= 5 << 24;
+    try std.testing.expectEqual(@as(u4, 5), decode(g).?.group);
+    // Per-note controllers aren't read yet.
+    try std.testing.expect(decode(pack2(0, 0x0, 0, 60, 1)) == null);
 }

@@ -131,7 +131,8 @@ fn configureNativeDeps(b: *std.Build, mod: *std.Build.Module, target: std.Build.
         .flags = &.{"-fobjc-arc"},
     });
     mod.addCSourceFile(.{ .file = b.path("src/native_audio.c") });
-    mod.addCSourceFile(.{ .file = b.path("src/native_midi.c") });
+    // -fblocks: the MIDI 2.0 input port takes its callback as a block.
+    mod.addCSourceFile(.{ .file = b.path("src/native_midi.c"), .flags = &.{"-fblocks"} });
     mod.addCSourceFile(.{ .file = b.path("src/native_diag.c") });
     mod.addIncludePath(b.path("vendor"));
 
